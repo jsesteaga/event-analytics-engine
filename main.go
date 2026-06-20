@@ -6,7 +6,7 @@ import (
 	"log"
 	"net/http"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 )
 
 // func ConvertToJson() string {
@@ -19,7 +19,7 @@ import (
 // }
 
 func InitializeDB(path string) *sql.DB {
-	db, err := sql.Open("sqlite3", path)
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		fmt.Println("Error opening database:", err)
 	}
@@ -50,6 +50,8 @@ func main() {
 	http.HandleFunc("/events", api.HandlePostEvents)
 	http.HandleFunc("/summary", api.HandleSummary)
 	http.HandleFunc("/funnel", api.HandleGetFunnel)
+	http.HandleFunc("/retention", api.HandleRetention)
+	http.HandleFunc("/users/", api.HandleTimeline)
 
 	err := http.ListenAndServe(":8080", nil)
 	if err != nil {

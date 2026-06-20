@@ -1,9 +1,14 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"math"
+	"sort"
 	"time"
 )
+
+var ErrUserNotFound = errors.New("user not found")
 
 type Service struct {
 	repo *Repository
@@ -226,5 +231,198 @@ func (s *Service) GetFunnel(steps []string, from time.Time, to time.Time) (GetFu
 		From:  from.Format("2006-01-02"),
 		To:    to.Format("2006-01-02"),
 		Steps: funnelSteps,
+	}, nil
+}
+
+type RetentionResponse struct {
+	EntryEvent  string   `json:"entry_event"`
+	ReturnEvent string   `json:"return_event"`
+	From        string   `json:"from"`
+	To          string   `json:"to"`
+	Weeks       int      `json:"weeks"`
+	Cohorts     []Cohort `json:"cohorts"`
+}
+
+type Cohort struct {
+	Week       string     `json:"week"`
+	CohortSize int        `json:"cohort_size"`
+	Retention  []*float64 `json:"retention"`
+}
+
+type TimelineResponse struct {
+	UserID     string          `json:"user_id"`
+	From       string          `json:"from,omitempty"`
+	To         string          `json:"to,omitempty"`
+	EventCount int             `json:"event_count"`
+	Events     []TimelineEvent `json:"events"`
+}
+
+func isoWeekKey(t time.Time) string {
+	year, week := t.UTC().ISOWeek()
+	return fmt.Sprintf("%d-W%02d", year, week)
+}
+
+func startOfISOWeek(t time.Time) time.Time {
+	t = t.UTC()
+	weekday := int(t.Weekday())
+	if weekday == 0 {
+		weekday = 7
+	}
+	monday := t.AddDate(0, 0, -(weekday - 1))
+	return time.Date(monday.Year(), monday.Month(), monday.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+func roundToTwoDecimals(val float64) float64 {
+	return math.Round(val*100) / 100
+}
+
+func (s *Service) GetRetention(entryEvent, returnEvent string, from, to time.Time, weeks int) (RetentionResponse, error) {
+	entryEvents, err := s.repo.GetEntryEvents(entryEvent, from, to)
+	if err != nil {
+		return RetentionResponse{}, err
+	}
+
+	firstEntryByUser := make(map[string]time.Time)
+	for _, event := range entryEvents {
+		existing, ok := firstEntryByUser[event.UserID]
+		if !ok || event.OccurredAt.Before(existing) {
+			firstEntryByUser[event.UserID] = event.OccurredAt
+		}
+	}
+
+	cohortUsers := make(map[string][]string)
+	for userID, entryTime := range firstEntryByUser {
+		week := isoWeekKey(entryTime)
+		cohortUsers[week] = append(cohortUsers[week], userID)
+	}
+
+	allUserIDs := make([]string, 0, len(firstEntryByUser))
+	for userID := range firstEntryByUser {
+		allUserIDs = append(allUserIDs, userID)
+	}
+
+	returnEvents, err := s.repo.GetReturnEvents(returnEvent, allUserIDs)
+	if err != nil {
+		return RetentionResponse{}, err
+	}
+
+	returnsByUser := make(map[string][]time.Time)
+	for _, event := range returnEvents {
+		returnsByUser[event.UserID] = append(returnsByUser[event.UserID], event.OccurredAt)
+	}
+
+	weekKeys := make([]string, 0, len(cohortUsers))
+	for week := range cohortUsers {
+		weekKeys = append(weekKeys, week)
+	}
+	sort.Strings(weekKeys)
+
+	cohorts := make([]Cohort, 0, len(weekKeys))
+	for _, week := range weekKeys {
+		users := cohortUsers[week]
+		cohortSize := len(users)
+
+		retention := make([]*float64, weeks)
+		weekZero := 1.0
+		retention[0] = &weekZero
+
+		entryWeekStart, err := parseISOWeekKey(week)
+		if err != nil {
+			return RetentionResponse{}, err
+		}
+
+		for w := 1; w < weeks; w++ {
+			targetWeekStart := entryWeekStart.AddDate(0, 0, 7*w)
+			returned := 0
+
+			for _, userID := range users {
+				entryTime := firstEntryByUser[userID]
+				for _, returnTime := range returnsByUser[userID] {
+					if returnTime.Before(entryTime) {
+						continue
+					}
+					if startOfISOWeek(returnTime).Equal(targetWeekStart) {
+						returned++
+						break
+					}
+				}
+			}
+
+			var rate float64
+			if cohortSize > 0 {
+				rate = roundToTwoDecimals(float64(returned) / float64(cohortSize))
+			}
+			retention[w] = &rate
+		}
+
+		cohorts = append(cohorts, Cohort{
+			Week:       week,
+			CohortSize: cohortSize,
+			Retention:  retention,
+		})
+	}
+
+	return RetentionResponse{
+		EntryEvent:  entryEvent,
+		ReturnEvent: returnEvent,
+		From:        from.Format("2006-01-02"),
+		To:          to.Format("2006-01-02"),
+		Weeks:       weeks,
+		Cohorts:     cohorts,
+	}, nil
+}
+
+func parseISOWeekKey(weekKey string) (time.Time, error) {
+	var year, week int
+	_, err := fmt.Sscanf(weekKey, "%d-W%d", &year, &week)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	jan4 := time.Date(year, time.January, 4, 0, 0, 0, 0, time.UTC)
+	weekday := int(jan4.Weekday())
+	if weekday == 0 {
+		weekday = 7
+	}
+	weekOneMonday := jan4.AddDate(0, 0, -(weekday - 1))
+	return weekOneMonday.AddDate(0, 0, (week-1)*7), nil
+}
+
+func (s *Service) GetTimeline(userID, fromStr, toStr string) (TimelineResponse, error) {
+	exists, err := s.repo.UserExists(userID)
+	if err != nil {
+		return TimelineResponse{}, err
+	}
+	if !exists {
+		return TimelineResponse{}, ErrUserNotFound
+	}
+
+	var fromPtr, toPtr *time.Time
+	if fromStr != "" {
+		fromTime, err := time.Parse("2006-01-02", fromStr)
+		if err != nil {
+			return TimelineResponse{}, fmt.Errorf("invalid from date: %w", err)
+		}
+		fromPtr = &fromTime
+	}
+	if toStr != "" {
+		toTime, err := time.Parse("2006-01-02", toStr)
+		if err != nil {
+			return TimelineResponse{}, fmt.Errorf("invalid to date: %w", err)
+		}
+		toPtr = &toTime
+	}
+
+	events, err := s.repo.GetUserEvents(userID, fromPtr, toPtr)
+	if err != nil {
+		return TimelineResponse{}, err
+	}
+
+	return TimelineResponse{
+		UserID:     userID,
+		From:       fromStr,
+		To:         toStr,
+		EventCount: len(events),
+		Events:     events,
 	}, nil
 }

@@ -1,0 +1,8 @@
+# Binaries and local database
+*.exe
+pulse-proj
+pulse.db
+
+# IDE / editor
+.cursor/
+.vscode/
